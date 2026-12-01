@@ -36,20 +36,30 @@ HTTP 网关在 `http://127.0.0.1:18434`，API 直连端口是 `19434`，数据�
 
 - 归集期按 UTC 整点识别，小时以零开始编号。小时毛发电量用累计 Wh 的相邻差分，换装小时分别计算旧表剩余发电与新表已发电再相加。连续实测小时使用同一台表的相邻累计值必须相等。
 - 仅用早于缺段时点、同一支路、同一光照分层、常规表计实测小时训练。光照分层为直射或散射。输入为辐照量及独立参照支路的 Wh，通过标准化后用 Huber 线性回归，使离群计量对拟合影响减小。最低 8 个观测训练点，每个特征至少有三个不同值，超出有效训练范围的请求需要补录数据。预测按支路上限截断并四舍五入至整数 Wh。模型输出包括样本数、数据摘要及训练绝对误差中位数。
-- 有可核实的同表实测边界时，缺段总量以终始累计值之差为准。若只有模型估计，则分户汇总采用估计值，回执明确列出该部分。超过设备容量或累积表倒退时不能封存。
+- 有可核实的同表实测边界时，缺段总量以终始累计值之差为准。若只有模型估计，则分户汇总采用估计值，回执明确列出该部分。超过设备容量或累积表倒退时不能封存。零累计差额的同表“桥”不含实测电量，对应缺段仍保留模型估计。
 - 分配使用最大余数法。先为每份 10,000 基点分母的整数精确配额取整到 Wh，余下的 Wh 按余数从大至小发放，同余数按成员编号排序。统计只包括模拟发电电量。
+
+## 参照表失准处置
+
+参照支路的读数可登记一段 UTC 失准窗口（`POST /reference-blackouts`，整点边界）。系统为每条缺段估算保存其目标小时与全部训练小时依据（`gap_estimate_sources`），据此执行：
+
+1. 共用该参照表、且仍在收集期的估算，只要目标或训练依据触及失准窗口，立即置为 `suspended`（原因 `blackout_overlap`）；查不到依据的估算同样停用（`unverifiable_basis`）。依据未触及窗口的估算保持 `active`，照常入账。已封账期不受影响，分户电量照旧。
+2. 停用的估算只能用辐照量单特征 Huber 回归重算（`recompute_solar_gap`，`feature_set='irradiation_only'`），不再读取参照支路。重算失败时估算保持挂起，可重复派发重试，成功后恢复 `active`。
+3. 挂起估算或缺可信电量的时段会拒绝封账，直到重算补齐；封账只计入 `active` 估算。
+4. 失准前已排队的双特征重建任务在执行时复查失准窗口，触及即失败，绝不把失效结果写回。对未生成估算的缺段，调度接口会自动改派辐照重算任务。
+
 
 ## 开发与结构
 
 | 路径 | 范围 |
 |---|---|
 | `backend/core/` | JWT、审计、持久任务、Redis 心跳及错误处理 |
-| `backend/domain/` | 归集期、表计换装、缺段、同表桥接、协议和结算 |
+| `backend/domain/` | 归集期、表计换装、缺段、同表桥接、参照失准隔离、协议和结算 |
 | `backend/migrations/` | 设备、期数、输入证据、模型结果及封存凭单 |
 | `gateway/` | Nginx HTTP 反向代理 |
 
 容器使用 Python 3.11、FastAPI、scikit-learn、PostgreSQL 16 和 Redis。Compose 启动 API、Nginx、worker、数据库及 Redis 共五服务。默认 `SEED_DEMO=true`。可以在本机修改 `JWT_SECRET`、`DB_PASSWORD` 和各 `DEMO_*_PASSWORD`。本地开发先用 `pip install -r backend/requirements.txt` 安装依赖，配置 `DATABASE_URL`、`REDIS_URL`、`PROJECT_ID` 和 `JWT_SECRET`，再于 `backend/` 启动 `uvicorn main:app` 与 `python -m core.queue_worker`。
 
-光照分层在 `interval_metering.py` 和 `020_meter_evidence.sql`。观测类型为 `normal`、`swap`、`missing`，同样在这两个文件定义。归集状态在 `010_branches_and_periods.sql`、`accounting_period.py`、`period_settlement.py`。角色见各路由依赖、`001_core.sql` 和 `scripts/seed_demo.py`。
+光照分层在 `interval_metering.py` 和 `020_meter_evidence.sql`。观测类型为 `normal`、`swap`、`missing`，同样在这两个文件定义。归集状态在 `010_branches_and_periods.sql`、`accounting_period.py`、`period_settlement.py`。参照失准窗口、估算挂起状态（`active`/`suspended`）与依据留存在 `050_reference_blackouts.sql`、`reference_trust.py`、`blackout_routes.py`。角色见各路由依赖、`001_core.sql` 和 `scripts/seed_demo.py`。
 
 许可证参见 [LICENSE](LICENSE)。

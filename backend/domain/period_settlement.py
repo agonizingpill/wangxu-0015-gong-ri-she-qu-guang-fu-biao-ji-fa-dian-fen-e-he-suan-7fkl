@@ -9,7 +9,8 @@ def close(conn, period, username):
         raise DomainError(409, "Period still requires signed dual meter swap readings")
     intervals = conn.execute(
         "SELECT i.slot,i.source,i.first_meter,i.last_meter,i.opening_wh,i.closing_wh,"
-        "i.generated_wh AS measured_wh,e.generated_wh AS estimated_wh "
+        "i.generated_wh AS measured_wh,e.generated_wh AS estimated_wh,"
+        "COALESCE(e.status,'active') AS estimate_status "
         "FROM generation_intervals i LEFT JOIN gap_estimates e USING(period_code,slot) "
         "WHERE i.period_code=%s",
         (code,),
@@ -17,6 +18,9 @@ def close(conn, period, username):
     branch = branch_registry.fetch(conn, period["branch_code"])
     bridges = meter_bridge.identify(intervals, branch["rated_hour_wh"])
     bridged_slots = {slot for bridge in bridges for slot in range(bridge["first_slot"], bridge["last_slot"] + 1)}
+    suspended = sorted(i["slot"] for i in intervals if i["estimate_status"] == "suspended")
+    if suspended:
+        raise DomainError(409, f"Estimates are suspended pending irradiation recompute for slots {suspended[:20]}")
     ready = bridged_slots | {
         i["slot"] for i in intervals if i["measured_wh"] is not None or i["estimated_wh"] is not None
     }

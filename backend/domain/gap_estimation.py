@@ -1,7 +1,7 @@
 """Reconstruct a recorded telemetry gap reproducibly through the worker."""
 from core.errors import DomainError
 from core.jobs import enqueue
-from domain import accounting_period, branch_registry, feature_history, robust_generation
+from domain import accounting_period, reference_trust
 
 
 def target_interval(conn, period, slot):
@@ -15,9 +15,27 @@ def target_interval(conn, period, slot):
     return row
 
 
+def _existing(conn, code, slot):
+    return conn.execute(
+        "SELECT * FROM gap_estimates WHERE period_code=%s AND slot=%s", (code, slot)
+    ).fetchone()
+
+
 def schedule(conn, period, slot):
-    target_interval(conn, period, slot)
+    """Queue reconstruction for an unresolved gap, or irradiation recompute for a suspended one."""
+    target = target_interval(conn, period, slot)
+    existing = _existing(conn, period["code"], slot)
+    if existing is not None and existing["status"] == "active":
+        return enqueue(conn, "reconstruct_solar_gap", {"code": period["code"], "slot": slot})
+    if existing is not None or reference_trust.reference_reconstruction_blocked(conn, period, target):
+        return enqueue(conn, "recompute_solar_gap", {"code": period["code"], "slot": slot})
     return enqueue(conn, "reconstruct_solar_gap", {"code": period["code"], "slot": slot})
+
+
+def schedule_recompute(conn, period, slot):
+    """Explicitly queue an irradiation-only recompute; works while a gap is still unresolved."""
+    target_interval(conn, period, slot)
+    return enqueue(conn, "recompute_solar_gap", {"code": period["code"], "slot": slot})
 
 
 def reconstruct(conn, code, slot):
@@ -26,13 +44,18 @@ def reconstruct(conn, code, slot):
     old = conn.execute(
         "SELECT * FROM gap_estimates WHERE period_code=%s AND slot=%s", (code, slot)
     ).fetchone()
-    if old:
+    if old is not None:
+        if old["status"] == "suspended":
+            raise DomainError(
+                409,
+                "The stored estimate was suspended by a reference-feeder blackout; "
+                "run an irradiation-only recompute instead",
+            )
         return old
-    rows = feature_history.samples(conn, period, target)
-    branch = branch_registry.fetch(conn, period["branch_code"])
-    wh, error = robust_generation.fit_predict(rows, target, branch["rated_hour_wh"])
-    return conn.execute(
-        "INSERT INTO gap_estimates(period_code,slot,generated_wh,training_samples,training_digest,training_medae_wh) "
-        "VALUES (%s,%s,%s,%s,%s,%s) RETURNING *",
-        (code, slot, wh, len(rows), feature_history.digest(rows), error),
-    ).fetchone()
+    return reference_trust.reconstruct_from_reference(conn, period, target)
+
+
+def recompute(conn, code, slot):
+    period = accounting_period.fetch(conn, code, change=True)
+    target = target_interval(conn, period, slot)
+    return reference_trust.recompute_with_irradiance(conn, period, target)

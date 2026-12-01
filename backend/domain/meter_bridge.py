@@ -22,5 +22,9 @@ def identify(intervals, capacity_wh):
         delta = right["opening_wh"] - left["closing_wh"]
         if not 0 <= delta <= capacity_wh * len(slots):
             raise DomainError(409, "Cumulative meter counter bridge contradicts the physical generation capacity")
+        # A zero counter delta carries no measured energy for the gap; such an hour must
+        # keep its model estimate instead of being sealed as a meter bridge.
+        if delta == 0:
+            continue
         results.append({"first_slot": first, "last_slot": last, "meter_serial": meter, "generated_wh": delta})
     return results

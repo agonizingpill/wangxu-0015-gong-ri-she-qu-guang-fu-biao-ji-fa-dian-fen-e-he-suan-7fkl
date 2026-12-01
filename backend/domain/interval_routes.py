@@ -14,8 +14,11 @@ def intervals(code: Code, _user=Depends(allow())):
     with transaction() as conn:
         accounting_period.fetch(conn, code)
         rows = conn.execute(
-            "SELECT i.*, e.generated_wh AS estimated_wh FROM generation_intervals i "
-            "LEFT JOIN gap_estimates e USING(period_code, slot) WHERE i.period_code=%s ORDER BY i.slot", (code,)
+            "SELECT i.*, e.generated_wh AS estimated_wh, e.status AS estimate_status, "
+            "e.feature_set AS estimate_feature_set, e.suspended_reason "
+            "FROM generation_intervals i "
+            "LEFT JOIN gap_estimates e USING(period_code, slot) WHERE i.period_code=%s ORDER BY i.slot",
+            (code,),
         ).fetchall()
     return {"intervals": rows}
 
